@@ -1,0 +1,17 @@
+.env
+.streamlit/secrets.toml
+google-service-account*.json
+*service-account*.json
+credentials.json
+
+alip.db
+alip.db-*
+alip.db.*
+exports/
+
+__pycache__/
+*.py[cod]
+.venv/
+
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+requests
+pydantic
+google-genai
+python-dotenv
+googlenewsdecoder
+# Optional, only needed if you enable Google Sheets export:
+# gspread
+# google-auth
+streamlit
+pandas
+fastapi
+uvicorn
+trafilatura==2.3.1

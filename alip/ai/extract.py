@@ -3,8 +3,8 @@ extract.py
 ----------
 Pass 2: the article text (plus its headline) goes to Gemini, which decides FOR
 ITSELF whether the article is a MOVEMENT, NEWS or IRRELEVANT and fills in the
-details and a summary. Pass 1's label is deliberately not sent, so a wrong
-guess from the headline cannot bias the decision.
+details and a summary. The Scikit route is deliberately not sent, so a wrong
+classifier guess cannot bias the extraction decision.
 
 Gemini is asked nicely in the prompt, but the rules that matter are enforced
 here in code:
@@ -44,7 +44,7 @@ def _clean(value):
 
 def source_name_from_title(title: str):
     """'... - Economic Times' -> 'Economic Times' (None if there is no sensible suffix)."""
-    head, sep, tail = title.rpartition(" - ")
+    _, sep, tail = title.rpartition(" - ")
     tail = tail.strip()
     return tail if sep and 2 <= len(tail) <= 40 else None
 
@@ -130,6 +130,17 @@ def build_pass2_prompt(items: list[dict], today: date | None = None) -> str:
         '"board_appointment"\n'
         '- "new_role", "company": strings or null (for a departure or retirement use '
         '"previous_role" for the role they held and leave "new_role" null)\n'
+        'For "company", use the organisation\'s most widely used common name, rather than '
+        'copying legal-name wording from the article. Omit legal-form suffixes such as '
+        'Ltd, Limited, Inc, Incorporated, PLC, PCL, and Public Company Limited.\n'
+        'Use one consistent common-name form when the same organisation is referred to by '
+        'an abbreviation or a full name. Examples (illustrative, not a fixed alias list): '
+        'use "SAS" consistently for "SAS" / "Scandinavian Airlines"; use "Thai Airways" '
+        'rather than switching between it and "Thai Airways International Public Company '
+        'Limited".\n'
+        'Never replace a subsidiary with its parent company (for example, "Air India Express" '
+        'is not "Air India"). If unsure whether names refer to the same organisation or '
+        'whether an organisation is a subsidiary, keep the name as written in the article.\n'
         '- "previous_role", "previous_company": what the person did before, or null\n'
         '- "predecessor": full name of the person they replace, if the article says so, else null\n'
         '- "effective_date": "YYYY-MM-DD" only. If the text gives a day and month without a year, '
@@ -279,7 +290,10 @@ def extract_from_articles(items: list[dict]) -> list[dict]:
             response = _call_gemini_with_retry(build_pass2_prompt(chunk))
             result, stats = parse_pass2_response(response.text, chunk)
         except Exception as e:
-            print(f"  [warn] Pass 2 failed for {len(chunk)} article(s); they stay queued: {str(e)[:160]}")
+            print(
+                f"  [error] Pass 2 batch failed for {len(chunk)} article(s); "
+                f"all remain queued for retry: {str(e)[:200]}"
+            )
             result = [{**_blank_outcome(), "status": "failed"} for _ in chunk]
             stats = {}
         if any(stats.values()):

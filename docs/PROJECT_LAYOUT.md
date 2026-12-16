@@ -1,41 +1,36 @@
 # ALIP Project Layout
 
-## Application entrypoints
+## Production flow
 
-- `main.py` runs the legacy pipeline.
-- `pipeline_v2.py` runs the Pass 1 / queue / Pass 2 CLI.
-- `app.py` provides the Streamlit dashboard.
-- `api.py` provides the FastAPI application.
-- Root compatibility modules preserve the imports used by older scripts and
-  the legacy entrypoint; implementation code lives under `alip/`.
+- `main.py` selects `news` or `movement` mode and runs the Scikit-routed pipeline.
+- `alip/core/pipeline_v2.py` orchestrates RSS collection, article download,
+  Scikit classification, Gemini extraction, queueing, and persistence.
+- `python -m alip.core.pipeline_v2 --reevaluate-pending` backs up the database,
+  re-scores unresolved leadership classifications, and retains only candidates
+  meeting the Stage-1 threshold for movement processing.
 
 ## Implementation packages
 
-- `alip/core/`: pipeline orchestration, triage, and shared workflow helpers.
+- `alip/core/`: pipeline orchestration and workflow helpers.
 - `alip/ai/`: Gemini client, extraction, prompts, and data models.
-- `alip/database/`: SQLite persistence, deduplication helpers, and DB viewer.
-- `sources/`: Google News, LinkedIn, and article fetching integrations.
-- `exporters/`: audit, Sheets, and Slack exports.
-
-Internal imports use the package layout. Root compatibility modules alias the
-package modules (rather than copying their names), so existing imports and
-module-level settings such as `db.DB_PATH` keep working.
+- `alip/model/`: production Scikit-learn inference, feature transforms, and model artifact.
+- `alip/database/`: PostgreSQL persistence, deduplication helpers, and DB viewer.
+- `sources/`: Google News RSS and article fetching integrations.
 
 ## Runtime data and configuration
 
 - `.env.example` documents variables; the actual `.env` remains at the root.
-- The default database is the project-root `alip.db`.
-- `ALIP_DB` overrides the database. Absolute paths are used directly;
-  relative paths resolve from the project root.
-- Generated CSVs are written to the project-root `exports/` directory.
-- Database and export paths do not depend on the command's current directory.
+- `DATABASE_URL` selects the PostgreSQL database; the local `.env` should point
+  to the `Scraper` database.
+- `DATABASE_SCHEMA` selects the PostgreSQL schema and defaults to `public`.
+- Classifier CSV output is opt-in with `--export-classifier`; normal scans do
+  not run the internal Slack or Sheets exporters.
+- `SCIKIT_PRE_SCRAPE_THRESHOLD` configures the Stage-1 download gate (default
+  `0.25`). Pending article snippets are stored for later re-evaluation.
 
-## Offline stage checks
+## Local-only resources
 
-Run all stage checks from a temporary working directory with the project root
-on `PYTHONPATH`. Do not pass a production database to Stage 1. The command in
-[README.md](../README.md#tests) uses a temporary `ALIP_DB` and keeps generated
-files out of the project.
-
-`tests.test_article_fetch` and `tests.test_article_summary` are manual tools
-that may access the network or Gemini.
+`tests/`, `exporters/`, `experiments/`, generated exports, local database files,
+logs, and credentials are ignored by Git and remain local to the developer.
+There is no dashboard, API server, scheduler, or deployment configuration in
+this repository; any such services are external to this project.

@@ -20,6 +20,8 @@ load_dotenv(PROJECT_ROOT / ".env")
 # API keys / secrets
 # ---------------------------------------------------------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+DATABASE_SCHEMA = os.environ.get("DATABASE_SCHEMA", "public")
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL")          # optional
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")  # optional
 GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID")              # optional
@@ -48,8 +50,14 @@ RECENCY_WINDOW_DAYS = 6      # only keep items published within this many days
 # and getting rate-limited/blocked (this already happened once with
 # DuckDuckGo scraping) — keep this moderate, don't max it out.
 FETCH_CONCURRENCY = 8
-MAX_DECODE_PER_QUERY = 15    # cap network calls to the Google News link decoder
+MAX_DECODE_PER_QUERY = 50    # cap network calls to the Google News link decoder
 MAX_FINAL_RESULTS = 50       # cap the final deduped output list (console/Slack only — DB always keeps everything)
+# Stage-1 Scikit gate; candidates below this score are not downloaded.
+SCIKIT_PRE_SCRAPE_THRESHOLD = float(
+    os.environ.get("SCIKIT_PRE_SCRAPE_THRESHOLD", "0.25")
+)
+if not 0.0 <= SCIKIT_PRE_SCRAPE_THRESHOLD <= 1.0:
+    raise ValueError("SCIKIT_PRE_SCRAPE_THRESHOLD must be between 0 and 1.")
 
 
 SCAN_START_HOUR = 10   # 24-hour format, local system time
@@ -61,8 +69,8 @@ GOOGLE_NEWS_QUERIES = [
     "airline CEO named",
     # "aerospace CEO appointed",
     # "airport CEO named",
-    "aviation chairman appointed",
-    "airline board member appointed",
+    # "aviation chairman appointed",
+    # "airline board member appointed",
     # "aerospace president appointed",
     # "aviation CFO named",
     # "airline managing director appointed",
@@ -86,10 +94,10 @@ GOOGLE_NEWS_QUERIES = [
 # at 2 calls/run regardless — but it does add real runtime, since each
 # region re-runs every query). Trim this list if scans get too slow.
 GOOGLE_NEWS_REGIONS = [
-    # {"hl": "en-US", "gl": "US", "ceid": "US:en"},   # North America
+    {"hl": "en-US", "gl": "US", "ceid": "US:en"},   # North America
     {"hl": "en-GB", "gl": "GB", "ceid": "GB:en"},   # UK / Europe
-    {"hl": "en-IN", "gl": "IN", "ceid": "IN:en"},   # South Asia
-    {"hl": "en-AE", "gl": "AE", "ceid": "AE:en"},   # Middle East / Gulf carriers
+    # {"hl": "en-IN", "gl": "IN", "ceid": "IN:en"},   # South Asia
+    # {"hl": "en-AE", "gl": "AE", "ceid": "AE:en"},   # Middle East / Gulf carriers
 ]
 
 # Google Custom Search JSON API — used to discover LinkedIn posts, since

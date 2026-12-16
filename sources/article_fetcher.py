@@ -42,34 +42,49 @@ def fetch_article_text(url: str, max_chars: int = 3000,
                        min_good_chars: int = 500, timeout: int = 15) -> dict:
     result = {"url": url, "text": None, "hint": "error", "chars": 0}
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
-        code = resp.status_code
-        if code in (401, 403):
-            result["hint"] = "blocked"
-        elif code in (404, 410):
-            result["hint"] = "gone"
-        elif code == 429 or code >= 500:
-            result["hint"] = "temporary"
-        elif code >= 400:
-            result["hint"] = "http_error"
-        else:
-            text = _tidy(trafilatura.extract(resp.text, include_comments=False,
-                                             include_tables=False) or "")
-            result["chars"] = len(text)
-            if not text:
-                result["hint"] = "empty"
+        with requests.get(url, headers=HEADERS, timeout=timeout) as resp:
+            code = resp.status_code
+            if code in (401, 403):
+                result["hint"] = "blocked"
+            elif code in (404, 410):
+                result["hint"] = "gone"
+            elif code == 429 or code >= 500:
+                result["hint"] = "temporary"
+            elif code >= 400:
+                result["hint"] = "http_error"
             else:
-                result["text"] = text[:max_chars]
-                result["hint"] = "ok" if len(text) >= min_good_chars else "thin"
-    except (requests.Timeout, requests.ConnectionError):
+                text = _tidy(
+                    trafilatura.extract(
+                        resp.text, include_comments=False, include_tables=False
+                    )
+                    or ""
+                )
+                result["chars"] = len(text)
+                if not text:
+                    result["hint"] = "empty"
+                else:
+                    result["text"] = text[:max_chars]
+                    result["hint"] = "ok" if len(text) >= min_good_chars else "thin"
+        if result["hint"] in ("blocked", "gone", "temporary", "http_error"):
+            print(f"  [article-fetch] HTTP {code}: {result['hint']}")
+    except (requests.Timeout, requests.ConnectionError) as error:
         result["hint"] = "temporary"
-    except requests.RequestException as e:
+        print(f"  [article-fetch] temporary request failure: {error}")
+    except requests.RequestException as error:
         result["hint"] = (
-            "error" if type(e).__name__ in ("InvalidURL", "InvalidSchema", "MissingSchema")
+            "error" if type(error).__name__ in ("InvalidURL", "InvalidSchema", "MissingSchema")
             else "temporary"
         )
-    except Exception:                      # parser crashes and other unexpected local failures
+        print(
+            f"  [article-fetch] {type(error).__name__}: {str(error)[:160]} "
+            f"(hint: {result['hint']})"
+        )
+    except Exception as error:              # isolate parser failures to this article
         result["hint"] = "error"
+        print(
+            f"  [article-fetch] extraction failed: {type(error).__name__}: "
+            f"{str(error)[:160]}"
+        )
     return result
 
 

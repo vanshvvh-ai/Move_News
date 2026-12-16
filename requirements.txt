@@ -1,13 +1,12 @@
-requests
-pydantic
 google-genai
-python-dotenv
 googlenewsdecoder
-# Optional, only needed if you enable Google Sheets export:
-# gspread
-# google-auth
-streamlit
-pandas
-fastapi
-uvicorn
+joblib
+numpy
+pydantic
+psycopg[binary]>=3.2,<4
+python-dotenv
+requests
+# Keep aligned with the serialized prefilter artifact.
+scikit-learn==1.9.1
+scipy
 trafilatura==2.3.1

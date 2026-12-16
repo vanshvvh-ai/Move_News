@@ -1,357 +1,385 @@
-"""
-db.py
------
-SQLite persistence.
-
-  moves             every leadership move found (one row per EVENT)
-  move_sources      every article that reported a move (many per move)
-  news              non-movement news items
-  news_sources      every article that reported a news item
-  processed_items   fingerprints already evaluated by Pass 1 or completed in Pass 2
-  pending_articles  work queue: headlines worth reading, article not yet read
-
-Duplicate handling for moves: instead of UNIQUE(name, company) on exact text,
-two records are the same event when they have the same change_type, were found
-within MERGE_WINDOW_DAYS of each other, and the person and company match by
-KEY (see dedupe_keys.py). Same person + same company later with a different
-change_type, or long after the window, becomes a new row.
-
-No external dependencies beyond the standard library and dedupe_keys.py.
-"""
+"""PostgreSQL persistence for ALIP."""
 
 import hashlib
 import os
-import shutil
-import sqlite3
-from datetime import datetime, timedelta
-from pathlib import Path
+import re
+from datetime import datetime, timedelta, timezone
 
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+
+from alip import config
 from . import dedupe_keys
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_configured_db_path = os.environ.get("ALIP_DB")
-if _configured_db_path:
-    _db_path = Path(_configured_db_path)
-    DB_PATH = str(_db_path if _db_path.is_absolute() else PROJECT_ROOT / _db_path)
-else:
-    DB_PATH = str(PROJECT_ROOT / "alip.db")
-SCHEMA_VERSION = 3
 
-MERGE_WINDOW_DAYS = 90        # same person+company+change_type inside this = same event
-NEWS_DUP_WINDOW_DAYS = 7      # same-story check looks back this far
+SCHEMA_VERSION = 1
+DB_SCHEMA = config.DATABASE_SCHEMA
+DB_CONNECT_TIMEOUT_SECONDS = 10
+
+MERGE_WINDOW_DAYS = 90
+NEWS_DUP_WINDOW_DAYS = 7
 
 _CONF_RANK = {"low": 0, "medium": 1, "high": 2}
 _QUALITY_RANK = {"good": 3, "thin": 2, "wrong_page": 1, "missing": 0}
-
-
-def get_connection() -> sqlite3.Connection:
-    """Open a connection to the database file (creates it if it doesn't exist)."""
-    return sqlite3.connect(DB_PATH)
-
-
-# --------------------------------------------------------------------------
-# Schema
-# --------------------------------------------------------------------------
-_MOVES_V1 = """
-CREATE TABLE {name} (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    executive_name TEXT NOT NULL COLLATE NOCASE,
-    new_role TEXT NOT NULL,
-    company TEXT NOT NULL COLLATE NOCASE,
-    source_url TEXT NOT NULL,
-    confidence TEXT NOT NULL,
-    discovered_at TEXT NOT NULL,
-    name_key TEXT NOT NULL,
-    company_key TEXT NOT NULL,
-    change_type TEXT NOT NULL DEFAULT 'appointment',
-    previous_role TEXT,
-    previous_company TEXT,
-    predecessor TEXT,
-    effective_date TEXT,
-    summary TEXT,
-    source_name TEXT,
-    published_at TEXT,
-    text_quality TEXT,
-    needs_review INTEGER NOT NULL DEFAULT 0
+_TABLES = (
+    "alip_schema_metadata",
+    "processed_articles",
+    "pending_articles",
+    "classification_results",
+    "moves",
+    "move_sources",
+    "news",
+    "news_sources",
 )
-"""
-
-_OTHER_TABLES_V1 = [
-    """CREATE TABLE IF NOT EXISTS move_sources (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        move_id INTEGER NOT NULL,
-        source_url TEXT NOT NULL,
-        source_name TEXT,
-        added_at TEXT NOT NULL,
-        UNIQUE(move_id, source_url)
-    )""",
-    """CREATE TABLE IF NOT EXISTS news (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        category TEXT NOT NULL,
-        summary TEXT,
-        source_name TEXT,
-        source_url TEXT NOT NULL UNIQUE,
-        published_at TEXT,
-        text_quality TEXT,
-        discovered_at TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS news_sources (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        news_id INTEGER NOT NULL,
-        source_url TEXT NOT NULL,
-        source_name TEXT,
-        added_at TEXT NOT NULL,
-        UNIQUE(news_id, source_url)
-    )""",
-    """CREATE TABLE IF NOT EXISTS pending_articles (
-        content_hash TEXT PRIMARY KEY,
-        headline TEXT NOT NULL,
-        url TEXT NOT NULL,
-        published_at TEXT,
-        kind TEXT NOT NULL,
-        category TEXT,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_moves_company_change ON moves(company_key, change_type)",
-    "CREATE INDEX IF NOT EXISTS idx_news_category ON news(category, discovered_at)",
-]
 
 
-def _table_exists(conn, name: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-    ).fetchone() is not None
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def get_connection() -> psycopg.Connection:
+    """Connect to PostgreSQL using DATABASE_URL and return mapping rows."""
+    database_url = config.DATABASE_URL
+    if not database_url:
+        raise RuntimeError(
+            "DATABASE_URL is not configured. Set it in the project .env file "
+            "or process environment, for example "
+            "DATABASE_URL=postgresql://user:password@localhost:5432/Scraper."
+        )
+    if os.environ.get("ALIP_DB") or "DB_PATH" in globals():
+        raise RuntimeError(
+            "The SQLite ALIP_DB/DB_PATH override is no longer supported. "
+            "Configure DATABASE_URL and, if needed, DATABASE_SCHEMA instead."
+        )
+
+    conn = psycopg.connect(
+        database_url,
+        row_factory=dict_row,
+        autocommit=True,
+        connect_timeout=DB_CONNECT_TIMEOUT_SECONDS,
+    )
+    if DB_SCHEMA:
+        try:
+            conn.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(DB_SCHEMA))
+            )
+        except Exception:
+            conn.close()
+            raise
+    conn.autocommit = False
+    return conn
 
 
 def init_db() -> None:
-    """
-    Create or upgrade the database. Safe to call every run.
-    An existing pre-v1 database is upgraded in place after an automatic
-    backup copy is written next to it (alip.db.bak_before_v1).
-    """
+    """Create the clean PostgreSQL schema idempotently; SQLite files are ignored."""
     conn = get_connection()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS processed_items (
-            content_hash TEXT PRIMARY KEY,
-            processed_at TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    has_moves = _table_exists(conn, "moves")
-    has_pending_articles = _table_exists(conn, "pending_articles")
-    if version < 2:
-        if not _table_exists(conn, "moves"):
-            conn.execute(_MOVES_V1.format(name="moves"))
-        elif version == 0:
-            conn.close()
-            _backup_before_migration("bak_before_v1")
-            conn = get_connection()
-            _migrate_moves_to_v1(conn)
-        else:                              # version 1 -> 2: one extra column, nothing removed
-            conn.close()
-            _backup_before_migration("bak_before_v2")
-            conn = get_connection()
-            _add_column_if_missing(conn, "moves", "predecessor", "TEXT")
-
-    for stmt in _OTHER_TABLES_V1:
-        conn.execute(stmt)
-    if version < 2:
-        conn.execute("PRAGMA user_version = 2")
-    conn.commit()
-
-    if version < 3:
-        if has_pending_articles or has_moves:
-            conn.close()
-            _backup_before_migration("bak_before_v3")
-            conn = get_connection()
-        _add_column_if_missing(conn, "pending_articles", "download_attempts",
-                               "INTEGER NOT NULL DEFAULT 0")
-        _add_column_if_missing(conn, "pending_articles", "download_state",
-                               "TEXT NOT NULL DEFAULT 'pending'")
-        conn.execute("PRAGMA user_version = 3")
-        conn.commit()
-
-    if _has_missing_source_links(conn):
-        conn.close()
-        _backup_before_migration("bak_before_source_backfill")
-        conn = get_connection()
-        _backfill_source_links(conn)
-    conn.close()
-
-
-# def _backup_before_migration() -> None:
-#     if os.path.exists(DB_PATH):
-#         backup = DB_PATH + ".bak_before_v1"
-#         if not os.path.exists(backup):
-#             shutil.copy2(DB_PATH, backup)
-def _backup_before_migration(suffix: str = "bak_before_v1") -> None:
-    if os.path.exists(DB_PATH):
-        backup = DB_PATH + "." + suffix
-        if not os.path.exists(backup):
-            shutil.copy2(DB_PATH, backup)
-
-
-def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
-        conn.commit()
-
-
-def _has_missing_source_links(conn: sqlite3.Connection) -> bool:
-    for parent, sources, parent_id, source_id in (
-        ("moves", "move_sources", "id", "move_id"),
-        ("news", "news_sources", "id", "news_id"),
-    ):
-        if conn.execute(
-            f"""SELECT 1 FROM {parent} p
-                WHERE COALESCE(p.source_url, '') <> ''
-                  AND NOT EXISTS (
-                      SELECT 1 FROM {sources} s
-                      WHERE s.{source_id} = p.{parent_id}
-                        AND s.source_url = p.source_url
-                  )
-                LIMIT 1"""
-        ).fetchone():
-            return True
-    return False
-
-
-def _backfill_source_links(conn: sqlite3.Connection) -> None:
-    """Restore each record's original source association without duplicating links."""
-    conn.execute("BEGIN")
     try:
+        with conn.transaction():
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS alip_schema_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO alip_schema_metadata (key, value)
+                   VALUES ('schema_version', %s)
+                   ON CONFLICT (key) DO NOTHING""",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS processed_articles (
+                    content_hash TEXT PRIMARY KEY,
+                    processed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS pending_articles (
+                    content_hash TEXT PRIMARY KEY,
+                    headline TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    published_at TEXT,
+                    kind TEXT NOT NULL,
+                    category TEXT,
+                    snippet TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    download_attempts INTEGER NOT NULL DEFAULT 0,
+                    download_state TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS classification_results (
+                    content_hash TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK (mode IN ('news', 'movement')),
+                    route TEXT NOT NULL CHECK (
+                        route IN ('LEADERSHIP_CHANGE', 'GENERAL_NEWS')
+                    ),
+                    pre_scrape_prob DOUBLE PRECISION NOT NULL,
+                    post_scrape_prob DOUBLE PRECISION,
+                    scrape_hint TEXT,
+                    classified_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (content_hash, mode)
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS moves (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    executive_name TEXT NOT NULL,
+                    new_role TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    confidence TEXT NOT NULL,
+                    discovered_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    name_key TEXT NOT NULL,
+                    company_key TEXT NOT NULL,
+                    change_type TEXT NOT NULL DEFAULT 'appointment',
+                    previous_role TEXT,
+                    previous_company TEXT,
+                    predecessor TEXT,
+                    effective_date TEXT,
+                    summary TEXT,
+                    source_name TEXT,
+                    published_at TEXT,
+                    text_quality TEXT,
+                    needs_review SMALLINT NOT NULL DEFAULT 0
+                        CHECK (needs_review IN (0, 1))
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS move_sources (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    move_id BIGINT NOT NULL REFERENCES moves(id) ON DELETE CASCADE,
+                    source_url TEXT NOT NULL,
+                    source_name TEXT,
+                    added_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (move_id, source_url)
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS news (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    summary TEXT,
+                    source_name TEXT,
+                    source_url TEXT NOT NULL UNIQUE,
+                    published_at TEXT,
+                    text_quality TEXT,
+                    discovered_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS news_sources (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    news_id BIGINT NOT NULL REFERENCES news(id) ON DELETE CASCADE,
+                    source_url TEXT NOT NULL,
+                    source_name TEXT,
+                    added_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (news_id, source_url)
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_moves_company_change "
+                "ON moves(company_key, change_type)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_moves_discovered_at "
+                "ON moves(discovered_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_news_category "
+                "ON news(category, discovered_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_created_at "
+                "ON pending_articles(created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_classification_route "
+                "ON classification_results(route, mode)"
+            )
+    finally:
+        conn.close()
+
+
+def create_backup(label: str) -> str:
+    """Copy ALIP tables into a timestamped PostgreSQL backup schema."""
+    safe_label = re.sub(r"[^a-zA-Z0-9_]", "_", label).strip("_") or "backup"
+    backup_schema = f"alip_{safe_label}_{_now():%Y%m%d_%H%M%S_%f}"
+    conn = get_connection()
+    try:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         conn.execute(
-            """INSERT OR IGNORE INTO move_sources
-               (move_id, source_url, source_name, added_at)
-               SELECT m.id, m.source_url, m.source_name, m.discovered_at
-               FROM moves m
-               WHERE COALESCE(m.source_url, '') <> ''
-                 AND NOT EXISTS (
-                     SELECT 1 FROM move_sources s
-                     WHERE s.move_id = m.id AND s.source_url = m.source_url
-                 )"""
+            sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(backup_schema))
         )
-        conn.execute(
-            """INSERT OR IGNORE INTO news_sources
-               (news_id, source_url, source_name, added_at)
-               SELECT n.id, n.source_url, n.source_name, n.discovered_at
-               FROM news n
-               WHERE COALESCE(n.source_url, '') <> ''
-                 AND NOT EXISTS (
-                     SELECT 1 FROM news_sources s
-                     WHERE s.news_id = n.id AND s.source_url = n.source_url
-                 )"""
-        )
+        for table_name in _TABLES:
+            source = sql.Identifier(DB_SCHEMA, table_name)
+            destination = sql.Identifier(backup_schema, table_name)
+            exists = conn.execute(
+                """SELECT 1 FROM information_schema.tables
+                   WHERE table_schema = %s AND table_name = %s""",
+                (DB_SCHEMA, table_name),
+            ).fetchone()
+            if not exists:
+                continue
+            conn.execute(
+                sql.SQL("CREATE TABLE {} (LIKE {} INCLUDING ALL)").format(
+                    destination, source
+                )
+            )
+            conn.execute(
+                sql.SQL("INSERT INTO {} SELECT * FROM {}").format(
+                    destination, source
+                )
+            )
         conn.commit()
+        return backup_schema
     except Exception:
         conn.rollback()
         raise
-
-
-
-def _migrate_moves_to_v1(conn: sqlite3.Connection) -> None:
-    """
-    Rebuild `moves` without UNIQUE(executive_name, company) and with the new
-    columns. All rows and their ids are kept. Runs inside one transaction:
-    if anything fails, nothing changes.
-    """
-    conn.isolation_level = None          # we manage the transaction by hand
-    conn.row_factory = sqlite3.Row
-    conn.execute("BEGIN")
-    try:
-        conn.execute("DROP TABLE IF EXISTS moves_v1")
-        conn.execute(_MOVES_V1.format(name="moves_v1"))
-        for r in conn.execute("SELECT * FROM moves ORDER BY id").fetchall():
-            nk = dedupe_keys.name_key(r["executive_name"])
-            ck = dedupe_keys.company_key(r["company"])
-            needs_review = 1 if len(nk.split()) < 2 else 0
-            conn.execute(
-                """INSERT INTO moves_v1
-                   (id, executive_name, new_role, company, source_url, confidence,
-                    discovered_at, name_key, company_key, needs_review)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (r["id"], r["executive_name"], r["new_role"], r["company"],
-                 r["source_url"], r["confidence"], r["discovered_at"],
-                 nk, ck, needs_review),
-            )
-        conn.execute("DROP TABLE moves")
-        conn.execute("ALTER TABLE moves_v1 RENAME TO moves")
-        conn.execute("""CREATE TABLE IF NOT EXISTS move_sources (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            move_id INTEGER NOT NULL,
-            source_url TEXT NOT NULL,
-            source_name TEXT,
-            added_at TEXT NOT NULL,
-            UNIQUE(move_id, source_url))""")
-        conn.execute("""INSERT OR IGNORE INTO move_sources (move_id, source_url, added_at)
-                        SELECT id, source_url, discovered_at FROM moves""")
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
     finally:
-        conn.row_factory = None
-        conn.isolation_level = ""
+        conn.close()
 
 
-# --------------------------------------------------------------------------
-# Headline fingerprints (unchanged behaviour)
-# --------------------------------------------------------------------------
 def hash_content(text: str) -> str:
-    """Turn any string (a headline, a post URL) into a fixed-length fingerprint."""
+    """Turn any string into a fixed-length fingerprint."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def hash_article_url(url: str) -> str:
-    """Fingerprint a source article by its canonical URL, independent of its headline."""
+    """Fingerprint a source article by its canonical URL."""
     return hash_content(dedupe_keys.canonical_url(url))
 
 
 def is_already_processed(content_hash: str) -> bool:
     conn = get_connection()
-    row = conn.execute(
-        "SELECT 1 FROM processed_items WHERE content_hash = ?", (content_hash,)
-    ).fetchone()
-    conn.close()
-    return row is not None
+    try:
+        return conn.execute(
+            "SELECT 1 FROM processed_articles WHERE content_hash = %s",
+            (content_hash,),
+        ).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def get_processed_hashes(content_hashes: list[str]) -> set[str]:
+    """Return which candidate hashes are already processed using one query."""
+    hashes = list(set(content_hashes))
+    if not hashes:
+        return set()
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """SELECT content_hash FROM processed_articles
+               WHERE content_hash = ANY(%s)""",
+            (hashes,),
+        ).fetchall()
+        return {row["content_hash"] for row in rows}
+    finally:
+        conn.close()
+
+
+def get_pending_urls() -> set[str]:
+    """Return canonical URLs currently queued, using one database query."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT url FROM pending_articles WHERE url IS NOT NULL"
+        ).fetchall()
+        canonical_urls = set()
+        for row in rows:
+            canonical = dedupe_keys.canonical_url(row["url"])
+            if canonical:
+                canonical_urls.add(canonical)
+        return canonical_urls
+    finally:
+        conn.close()
 
 
 def is_pending_url(url: str) -> bool:
-    """Check pending URLs canonically to cover queue rows created by older versions."""
+    """Check pending URLs canonically to cover rows created by older versions."""
     canonical = dedupe_keys.canonical_url(url)
     if not canonical:
         return False
+    return canonical in get_pending_urls()
+
+
+def mark_processed(
+    content_hash: str, conn: psycopg.Connection | None = None
+) -> None:
+    """Mark a hash processed, optionally using a caller-owned transaction."""
+    if conn is not None:
+        conn.execute(
+            """INSERT INTO processed_articles (content_hash, processed_at)
+               VALUES (%s, %s) ON CONFLICT (content_hash) DO NOTHING""",
+            (content_hash, _now()),
+        )
+        return
+
+    owned_conn = get_connection()
+    try:
+        owned_conn.execute(
+            """INSERT INTO processed_articles (content_hash, processed_at)
+               VALUES (%s, %s) ON CONFLICT (content_hash) DO NOTHING""",
+            (content_hash, _now()),
+        )
+        owned_conn.commit()
+    finally:
+        owned_conn.close()
+
+
+def record_classification(
+    content_hash: str,
+    mode: str,
+    route: str,
+    pre_scrape_prob: float,
+    post_scrape_prob: float | None,
+    scrape_hint: str | None,
+) -> None:
+    """Persist the latest classifier decision for an article and scan mode."""
+    if mode not in ("news", "movement"):
+        raise ValueError(f"Unsupported scan mode: {mode}")
+    if route not in ("LEADERSHIP_CHANGE", "GENERAL_NEWS"):
+        raise ValueError(f"Unsupported classifier route: {route}")
+
     conn = get_connection()
-    urls = conn.execute("SELECT url FROM pending_articles").fetchall()
-    conn.close()
-    return any(dedupe_keys.canonical_url(row[0]) == canonical for row in urls)
+    try:
+        conn.execute(
+            """INSERT INTO classification_results
+               (content_hash, mode, route, pre_scrape_prob, post_scrape_prob,
+                scrape_hint, classified_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (content_hash, mode) DO UPDATE SET
+                   route = EXCLUDED.route,
+                   pre_scrape_prob = EXCLUDED.pre_scrape_prob,
+                   post_scrape_prob = EXCLUDED.post_scrape_prob,
+                   scrape_hint = EXCLUDED.scrape_hint,
+                   classified_at = EXCLUDED.classified_at""",
+            (
+                content_hash,
+                mode,
+                route,
+                float(pre_scrape_prob),
+                None if post_scrape_prob is None else float(post_scrape_prob),
+                scrape_hint,
+                _now(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
-def mark_processed(content_hash: str) -> None:
-    conn = get_connection()
-    conn.execute(
-        "INSERT OR IGNORE INTO processed_items (content_hash, processed_at) VALUES (?, ?)",
-        (content_hash, datetime.now().isoformat()),
-    )
-    conn.commit()
-    conn.close()
-
-
-# --------------------------------------------------------------------------
-# Moves
-# --------------------------------------------------------------------------
-def _find_match(candidates, nk: str, name: str, company: str):
-    """Return (row, fuzzy, via_acronym) for the first matching candidate, else None."""
+def _find_match(candidates, nk: str, company: str):
+    """Return (row, fuzzy, via_acronym) for the first matching candidate."""
     ck = dedupe_keys.company_key(company)
-    for row in candidates:                              # tier 1: exact keys
+    for row in candidates:
         if row["name_key"] == nk and row["company_key"] == ck:
             return row, False, False
-    for row in candidates:                              # tier 2: partial name + same company
+    for row in candidates:
         same, via_acronym = dedupe_keys.same_company(row["company"], company)
         if same and dedupe_keys.names_overlap(row["name_key"], nk):
             return row, True, via_acronym
@@ -361,227 +389,247 @@ def _find_match(candidates, nk: str, name: str, company: str):
 def _add_move_source(conn, move_id: int, url: str, source_name) -> None:
     if url:
         conn.execute(
-            "INSERT OR IGNORE INTO move_sources (move_id, source_url, source_name, added_at) "
-            "VALUES (?,?,?,?)",
-            (move_id, url, source_name, datetime.now().isoformat()),
+            """INSERT INTO move_sources (move_id, source_url, source_name, added_at)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (move_id, source_url) DO NOTHING""",
+            (move_id, url, source_name, _now()),
         )
 
 
 def _merge_into(conn, row, move, nk: str, fuzzy: bool, via_acronym: bool) -> None:
-    """Fill gaps in the stored row from the new record. Never overwrites good data."""
-    upd = {}
+    """Fill gaps in a stored move and preserve higher-quality values."""
+    updates = {}
+    if len(nk.split()) > len(row["name_key"].split()) and set(
+        row["name_key"].split()
+    ) <= set(nk.split()):
+        updates["executive_name"] = move.executive_name
+        updates["name_key"] = nk
 
-    # fuller name wins ("Dover" -> "Josh Dover")
-    if len(nk.split()) > len(row["name_key"].split()) and \
-            set(row["name_key"].split()) <= set(nk.split()):
-        upd["executive_name"] = move.executive_name
-        upd["name_key"] = nk
-
-    # for acronym matches, the spelled-out company is the better value
     if via_acronym and len(move.company) > len(row["company"]):
-        upd["company"] = move.company
-        upd["company_key"] = dedupe_keys.company_key(move.company)
+        updates["company"] = move.company
+        updates["company_key"] = dedupe_keys.company_key(move.company)
 
-    # keep the first role unless it was a placeholder
-    if (not row["new_role"] or row["new_role"].strip().lower() in ("unknown role", "")) \
-            and move.new_role:
-        upd["new_role"] = move.new_role
+    if (
+        not row["new_role"]
+        or row["new_role"].strip().lower() in ("unknown role", "")
+    ) and move.new_role:
+        updates["new_role"] = move.new_role
 
-    # fill-if-empty fields
-    for field in ("previous_role", "previous_company", "predecessor", "effective_date",
-                  "summary", "source_name", "published_at"):
-        new_val = getattr(move, field, None)
-        if new_val and not row[field]:
-            upd[field] = new_val
-    if "summary" in upd and getattr(move, "text_quality", None):
-        upd["text_quality"] = move.text_quality
-    elif getattr(move, "text_quality", None) and \
-            _QUALITY_RANK.get(move.text_quality, -1) > _QUALITY_RANK.get(row["text_quality"], -1):
-        upd["text_quality"] = move.text_quality
+    for field in (
+        "previous_role",
+        "previous_company",
+        "predecessor",
+        "effective_date",
+        "summary",
+        "source_name",
+        "published_at",
+    ):
+        value = getattr(move, field, None)
+        if value and not row[field]:
+            updates[field] = value
+    if "summary" in updates and getattr(move, "text_quality", None):
+        updates["text_quality"] = move.text_quality
+    elif (
+        getattr(move, "text_quality", None)
+        and _QUALITY_RANK.get(move.text_quality, -1)
+        > _QUALITY_RANK.get(row["text_quality"], -1)
+    ):
+        updates["text_quality"] = move.text_quality
 
-    # higher confidence wins
     if _CONF_RANK.get(move.confidence, -1) > _CONF_RANK.get(row["confidence"], -1):
-        upd["confidence"] = move.confidence
-
-    # a fuzzy merge is a guess: flag it so a person can check
+        updates["confidence"] = move.confidence
     if fuzzy:
-        upd["needs_review"] = 1
+        updates["needs_review"] = 1
 
-    if upd:
-        sets = ", ".join(f"{k} = ?" for k in upd)
-        conn.execute(f"UPDATE moves SET {sets} WHERE id = ?", (*upd.values(), row["id"]))
+    if updates:
+        assignments = ", ".join(f"{field} = %s" for field in updates)
+        conn.execute(
+            f"UPDATE moves SET {assignments} WHERE id = %s",
+            (*updates.values(), row["id"]),
+        )
 
 
 def save_move(move) -> bool:
-    """
-    Save a leadership move. Returns True if a NEW row was created, False if it
-    was merged into an existing event (so callers such as Slack alerts only
-    fire for genuinely new moves). Every call records the article link.
-    """
-    nk = dedupe_keys.name_key(move.executive_name)
-    ck = dedupe_keys.company_key(move.company)
+    """Save a movement and associate its source. Return True only for a new move."""
+    name_key = dedupe_keys.name_key(move.executive_name)
+    company_key = dedupe_keys.company_key(move.company)
     change_type = (getattr(move, "change_type", None) or "appointment").strip().lower()
     source_name = getattr(move, "source_name", None)
 
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
     try:
-        cutoff = (datetime.now() - timedelta(days=MERGE_WINDOW_DAYS)).isoformat()
+        cutoff = _now() - timedelta(days=MERGE_WINDOW_DAYS)
         candidates = conn.execute(
-            "SELECT * FROM moves WHERE change_type = ? AND discovered_at >= ?",
+            """SELECT * FROM moves
+               WHERE change_type = %s AND discovered_at >= %s""",
             (change_type, cutoff),
         ).fetchall()
-
-        found = _find_match(candidates, nk, move.executive_name, move.company)
+        found = _find_match(candidates, name_key, move.company)
         if found:
             row, fuzzy, via_acronym = found
-            _merge_into(conn, row, move, nk, fuzzy, via_acronym)
+            _merge_into(conn, row, move, name_key, fuzzy, via_acronym)
             _add_move_source(conn, row["id"], move.source_url, source_name)
             conn.commit()
             return False
 
-        needs_review = 1 if len(nk.split()) < 2 else 0
         cur = conn.execute(
             """INSERT INTO moves
-               (executive_name, new_role, company, source_url, confidence, discovered_at,
-                name_key, company_key, change_type, previous_role, previous_company, predecessor,
-                effective_date, summary, source_name, published_at, text_quality, needs_review)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (executive_name, new_role, company, source_url, confidence,
+                discovered_at, name_key, company_key, change_type, previous_role,
+                previous_company, predecessor, effective_date, summary, source_name,
+                published_at, text_quality, needs_review)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                       %s, %s, %s, %s)
+               RETURNING id""",
             (
-                move.executive_name, move.new_role or "", move.company, move.source_url,
-                move.confidence, datetime.now().isoformat(), nk, ck, change_type,
-                getattr(move, "previous_role", None), getattr(move, "previous_company", None), getattr(move, "predecessor", None),
-                getattr(move, "effective_date", None), getattr(move, "summary", None),
-                source_name, getattr(move, "published_at", None),
-                getattr(move, "text_quality", None), needs_review,
+                move.executive_name,
+                move.new_role or "",
+                move.company,
+                move.source_url,
+                move.confidence,
+                _now(),
+                name_key,
+                company_key,
+                change_type,
+                getattr(move, "previous_role", None),
+                getattr(move, "previous_company", None),
+                getattr(move, "predecessor", None),
+                getattr(move, "effective_date", None),
+                getattr(move, "summary", None),
+                source_name,
+                getattr(move, "published_at", None),
+                getattr(move, "text_quality", None),
+                int(len(name_key.split()) < 2),
             ),
         )
-        _add_move_source(conn, cur.lastrowid, move.source_url, source_name)
+        _add_move_source(conn, cur.fetchone()["id"], move.source_url, source_name)
         conn.commit()
         return True
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
-def get_all_moves() -> list[sqlite3.Row]:
+def get_all_moves() -> list[dict]:
     """Return every move ever recorded, newest first."""
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM moves ORDER BY discovered_at DESC").fetchall()
-    conn.close()
-    return rows
+    try:
+        return conn.execute(
+            "SELECT * FROM moves ORDER BY discovered_at DESC"
+        ).fetchall()
+    finally:
+        conn.close()
 
 
-def search_moves(search: str = "", company: str = "", confidence: str = "", limit: int = 100) -> list[dict]:
-    """
-    Moves ki list nikaalo, optional filters ke saath.
-      search     -> naam, role ya company mein kahin bhi ye text mile
-      company    -> sirf is company ki moves
-      confidence -> "high", "medium" ya "low"
-      limit      -> maximum kitni rows wapas deni hain
-    Newest pehle aati hain.
-    """
-    query = "SELECT * FROM moves WHERE 1=1"
+def search_moves(
+    search: str = "", company: str = "", confidence: str = "", limit: int = 100
+) -> list[dict]:
+    """Search movement records with optional text and confidence filters."""
+    query = "SELECT * FROM moves WHERE TRUE"
     params = []
-
     if search:
-        query += " AND (executive_name LIKE ? OR new_role LIKE ? OR company LIKE ?)"
+        query += (
+            " AND (executive_name ILIKE %s OR new_role ILIKE %s OR company ILIKE %s)"
+        )
         like = f"%{search}%"
-        params += [like, like, like]
-
+        params.extend((like, like, like))
     if company:
-        query += " AND company LIKE ?"
+        query += " AND company ILIKE %s"
         params.append(f"%{company}%")
-
     if confidence:
-        query += " AND LOWER(confidence) = ?"
+        query += " AND LOWER(confidence) = %s"
         params.append(confidence.lower())
-
-    query += " ORDER BY discovered_at DESC LIMIT ?"
+    query += " ORDER BY discovered_at DESC LIMIT %s"
     params.append(limit)
 
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(query, params).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        return conn.execute(query, params).fetchall()
+    finally:
+        conn.close()
 
 
 def get_stats() -> dict:
     conn = get_connection()
-    total = conn.execute("SELECT COUNT(*) FROM moves").fetchone()[0]
-    high = conn.execute(
-        "SELECT COUNT(*) FROM moves WHERE LOWER(confidence) = 'high'"
-    ).fetchone()[0]
-    cutoff = (datetime.now() - timedelta(hours=24)).isoformat()
-    last_24h = conn.execute(
-        "SELECT COUNT(*) FROM moves WHERE discovered_at >= ?", (cutoff,)
-    ).fetchone()[0]
-    conn.close()
-    return {"total_moves": total, "found_last_24h": last_24h, "high_confidence": high}
+    try:
+        cutoff = _now() - timedelta(hours=24)
+        row = conn.execute(
+            """SELECT COUNT(*) AS total_moves,
+                      COUNT(*) FILTER (
+                          WHERE LOWER(confidence) = 'high'
+                      ) AS high_confidence,
+                      COUNT(*) FILTER (
+                          WHERE discovered_at >= %s
+                      ) AS found_last_24h
+               FROM moves""",
+            (cutoff,),
+        ).fetchone()
+        return {
+            "total_moves": row["total_moves"],
+            "found_last_24h": row["found_last_24h"],
+            "high_confidence": row["high_confidence"],
+        }
+    finally:
+        conn.close()
 
 
 def find_probable_duplicates() -> list[tuple]:
-    """
-    Report-only: pairs of existing moves that the matching rules consider the
-    same event. Nothing is changed. Use it to review old data and to decide
-    what to add to COMPANY_ALIASES.
-    """
+    """Report likely duplicate moves without changing stored data."""
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM moves ORDER BY id").fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("SELECT * FROM moves ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
     pairs = []
-    for i, a in enumerate(rows):
-        for b in rows[i + 1:]:
-            if a["change_type"] != b["change_type"]:
+    for index, first in enumerate(rows):
+        for second in rows[index + 1 :]:
+            if first["change_type"] != second["change_type"]:
                 continue
-            same, _ = dedupe_keys.same_company(a["company"], b["company"])
-            if same and dedupe_keys.names_overlap(a["name_key"], b["name_key"]):
-                pairs.append((a, b))
+            same, _ = dedupe_keys.same_company(first["company"], second["company"])
+            if same and dedupe_keys.names_overlap(first["name_key"], second["name_key"]):
+                pairs.append((first, second))
     return pairs
 
 
-# --------------------------------------------------------------------------
-# News
-# --------------------------------------------------------------------------
-def _add_news_source(conn: sqlite3.Connection, news_id: int, url: str,
-                     source_name, added_at: str) -> None:
+def _add_news_source(
+    conn, news_id: int, url: str, source_name, added_at: datetime
+) -> None:
     if url:
         conn.execute(
-            "INSERT OR IGNORE INTO news_sources (news_id, source_url, source_name, added_at) "
-            "VALUES (?,?,?,?)", (news_id, url, source_name, added_at),
+            """INSERT INTO news_sources
+               (news_id, source_url, source_name, added_at)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (news_id, source_url) DO NOTHING""",
+            (news_id, url, source_name, added_at),
         )
 
 
 def save_news(item) -> bool:
-    """
-    Save a news item. Returns True if a new row was created. If the URL is
-    already stored, or a very similar story in the same category was stored
-    in the last NEWS_DUP_WINDOW_DAYS, the link is attached to the existing
-    story and False is returned.
-    """
+    """Store an aviation news item and associate duplicate sources."""
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
     try:
         source_name = getattr(item, "source_name", None)
-        now = datetime.now().isoformat()
-
-        same_url = conn.execute("SELECT id FROM news WHERE source_url = ?",
-                                (item.source_url,)).fetchone()
+        now = _now()
+        same_url = conn.execute(
+            "SELECT id FROM news WHERE source_url = %s", (item.source_url,)
+        ).fetchone()
         if same_url:
             _add_news_source(conn, same_url["id"], item.source_url, source_name, now)
             conn.commit()
             return False
 
-        cutoff = (datetime.now() - timedelta(days=NEWS_DUP_WINDOW_DAYS)).isoformat()
+        cutoff = now - timedelta(days=NEWS_DUP_WINDOW_DAYS)
         recent = conn.execute(
-            "SELECT id, title FROM news WHERE category = ? AND discovered_at >= ?",
+            """SELECT id, title FROM news
+               WHERE category = %s AND discovered_at >= %s""",
             (item.category, cutoff),
         ).fetchall()
-        for r in recent:
-            if dedupe_keys.same_story(r["title"], item.title):
-                _add_news_source(conn, r["id"], item.source_url, source_name, now)
+        for row in recent:
+            if dedupe_keys.same_story(row["title"], item.title):
+                _add_news_source(conn, row["id"], item.source_url, source_name, now)
                 conn.commit()
                 return False
 
@@ -589,42 +637,32 @@ def save_news(item) -> bool:
             """INSERT INTO news
                (title, category, summary, source_name, source_url, published_at,
                 text_quality, discovered_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (item.title, item.category, getattr(item, "summary", None), source_name,
-             item.source_url, getattr(item, "published_at", None),
-             getattr(item, "text_quality", None), now),
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (source_url) DO NOTHING
+               RETURNING id""",
+            (
+                item.title,
+                item.category,
+                getattr(item, "summary", None),
+                source_name,
+                item.source_url,
+                getattr(item, "published_at", None),
+                getattr(item, "text_quality", None),
+                now,
+            ),
         )
-        _add_news_source(conn, cur.lastrowid, item.source_url, source_name, now)
+        inserted = cur.fetchone()
+        if inserted is None:
+            existing = conn.execute(
+                "SELECT id FROM news WHERE source_url = %s",
+                (item.source_url,),
+            ).fetchone()
+            _add_news_source(conn, existing["id"], item.source_url, source_name, now)
+            conn.commit()
+            return False
+        _add_news_source(conn, inserted["id"], item.source_url, source_name, now)
         conn.commit()
         return True
-    finally:
-        conn.close()
-
-
-# --------------------------------------------------------------------------
-# Work queue: headlines worth reading whose article has not been read yet
-# --------------------------------------------------------------------------
-def add_pending(content_hash: str, headline: str, url: str, published_at,
-                kind: str, category=None) -> None:
-    conn = get_connection()
-    canonical = dedupe_keys.canonical_url(url)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if canonical and any(
-            dedupe_keys.canonical_url(row[0]) == canonical
-            for row in conn.execute("SELECT url FROM pending_articles").fetchall()
-        ):
-            conn.commit()
-            return
-        conn.execute(
-            """INSERT OR IGNORE INTO pending_articles
-               (content_hash, headline, url, published_at, kind, category, attempts,
-                download_attempts, download_state, created_at)
-               VALUES (?,?,?,?,?,?,0,0,'pending',?)""",
-            (content_hash, headline, canonical, published_at, kind, category,
-             datetime.now().isoformat()),
-        )
-        conn.commit()
     except Exception:
         conn.rollback()
         raise
@@ -632,149 +670,150 @@ def add_pending(content_hash: str, headline: str, url: str, published_at,
         conn.close()
 
 
-def get_pending(limit: int, max_attempts: int = 3) -> list[sqlite3.Row]:
-    """Return queued items oldest first, including entries using headline-only fallback."""
+def add_pending(
+    content_hash: str,
+    headline: str,
+    url: str,
+    published_at,
+    kind: str,
+    category=None,
+    snippet: str | None = None,
+) -> None:
+    """Add an article to the work queue unless its canonical URL is already queued."""
+    canonical = dedupe_keys.canonical_url(url)
     conn = get_connection()
-    conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute(
-            "SELECT * FROM pending_articles ORDER BY created_at LIMIT ?",
+        with conn.transaction():
+            if canonical:
+                existing_urls = conn.execute(
+                    "SELECT url FROM pending_articles"
+                ).fetchall()
+                if any(
+                    dedupe_keys.canonical_url(row["url"]) == canonical
+                    for row in existing_urls
+                ):
+                    return
+            conn.execute(
+                """INSERT INTO pending_articles
+                   (content_hash, headline, url, published_at, kind, category,
+                    snippet, attempts, download_attempts, download_state, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 0, 0, 'pending', %s)
+                   ON CONFLICT (content_hash) DO NOTHING""",
+                (
+                    content_hash,
+                    headline,
+                    canonical,
+                    published_at,
+                    kind,
+                    category,
+                    snippet,
+                    _now(),
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def get_pending(limit: int, max_attempts: int = 3) -> list[dict]:
+    """Return queued items oldest first, retaining fallback entries for processing.
+
+    `max_attempts` remains accepted for compatibility; exhausted downloads are
+    kept in the queue and processed with headline/snippet fallback instead.
+    """
+    conn = get_connection()
+    try:
+        return conn.execute(
+            "SELECT * FROM pending_articles ORDER BY created_at LIMIT %s",
             (limit,),
         ).fetchall()
-        return rows
     finally:
         conn.close()
 
 
-def record_download_failure(content_hash: str, max_attempts: int,
-                            permanent: bool = False) -> tuple[int, bool]:
-    """Record one failed download and persist when only headline fallback remains."""
+def record_download_failure(
+    content_hash: str, max_attempts: int, permanent: bool = False
+) -> tuple[int, bool]:
+    """Record a failed download and persist when only headline fallback remains."""
     conn = get_connection()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """UPDATE pending_articles
-               SET download_attempts = download_attempts + 1,
-                   download_state = CASE
-                       WHEN ? OR download_attempts + 1 >= ? THEN 'fallback'
-                       ELSE 'pending'
-                   END
-               WHERE content_hash = ?""",
-            (int(permanent), max_attempts, content_hash),
-        )
-        row = conn.execute(
-            """SELECT download_attempts, download_state
-               FROM pending_articles WHERE content_hash = ?""",
-            (content_hash,),
-        ).fetchone()
-        conn.commit()
+        with conn.transaction():
+            row = conn.execute(
+                """UPDATE pending_articles
+                   SET download_attempts = download_attempts + 1,
+                       download_state = CASE
+                           WHEN %s OR download_attempts + 1 >= %s THEN 'fallback'
+                           ELSE 'pending'
+                       END
+                   WHERE content_hash = %s
+                   RETURNING download_attempts, download_state""",
+                (permanent, max_attempts, content_hash),
+            ).fetchone()
         if row is None:
             return 0, bool(permanent)
-        return row[0], row[1] == "fallback"
-    except Exception:
-        conn.rollback()
-        raise
+        return row["download_attempts"], row["download_state"] == "fallback"
     finally:
         conn.close()
 
 
 def bump_attempts(content_hashes: list[str], max_attempts: int = 3) -> None:
-    """Compatibility helper for legacy callers; retry budgets use download_attempts."""
+    """Compatibility helper; retry budgets use download_attempts."""
+    if not content_hashes:
+        return
     conn = get_connection()
     try:
-        conn.executemany(
-            """UPDATE pending_articles
-               SET download_attempts = download_attempts + 1,
-                   attempts = attempts + 1,
-                   download_state = CASE
-                       WHEN download_attempts + 1 >= ? THEN 'fallback'
-                       ELSE download_state
-                   END
-               WHERE content_hash = ?""",
-            [(max_attempts, h) for h in content_hashes],
-        )
-        conn.commit()
+        with conn.transaction():
+            for content_hash in content_hashes:
+                conn.execute(
+                    """UPDATE pending_articles
+                       SET download_attempts = download_attempts + 1,
+                           attempts = attempts + 1,
+                           download_state = CASE
+                               WHEN download_attempts + 1 >= %s THEN 'fallback'
+                               ELSE download_state
+                           END
+                       WHERE content_hash = %s""",
+                    (max_attempts, content_hash),
+                )
     finally:
         conn.close()
 
 
 def remove_pending(content_hashes: list[str]) -> None:
+    if not content_hashes:
+        return
     conn = get_connection()
-    conn.executemany("DELETE FROM pending_articles WHERE content_hash = ?",
-                     [(h,) for h in content_hashes])
-    conn.commit()
-    conn.close()
+    try:
+        with conn.transaction():
+            for content_hash in content_hashes:
+                conn.execute(
+                    "DELETE FROM pending_articles WHERE content_hash = %s",
+                    (content_hash,),
+                )
+    finally:
+        conn.close()
 
 
-def _complete_pending_rows(conn: sqlite3.Connection, content_hashes: list[str]) -> None:
-    now = datetime.now().isoformat()
-    conn.executemany(
-        "INSERT OR IGNORE INTO processed_items (content_hash, processed_at) VALUES (?, ?)",
-        [(content_hash, now) for content_hash in content_hashes],
-    )
-    conn.executemany(
-        "DELETE FROM pending_articles WHERE content_hash = ?",
-        [(content_hash,) for content_hash in content_hashes],
-    )
+def _complete_pending_rows(conn, content_hashes: list[str]) -> None:
+    now = _now()
+    for content_hash in content_hashes:
+        conn.execute(
+            """INSERT INTO processed_articles (content_hash, processed_at)
+               VALUES (%s, %s) ON CONFLICT (content_hash) DO NOTHING""",
+            (content_hash, now),
+        )
+        conn.execute(
+            "DELETE FROM pending_articles WHERE content_hash = %s",
+            (content_hash,),
+        )
 
 
 def complete_pending(content_hashes: list[str]) -> None:
     """Atomically mark queue items processed and remove them from pending."""
+    if not content_hashes:
+        return
     conn = get_connection()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        _complete_pending_rows(conn, content_hashes)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+        with conn.transaction():
+            _complete_pending_rows(conn, content_hashes)
     finally:
         conn.close()
-
-# def search_moves(search: str = "", company: str = "", confidence: str = "", limit: int = 100) -> list[dict]:
-#     """
-#     Moves ki list nikaalo, optional filters ke saath.
-#       search     -> naam, role ya company mein kahin bhi ye text mile
-#       company    -> sirf is company ki moves
-#       confidence -> "high", "medium" ya "low"
-#       limit      -> maximum kitni rows wapas deni hain
-#     Newest pehle aati hain.
-#     """
-#     query = "SELECT * FROM moves WHERE 1=1"
-#     params = []
-
-#     if search:
-#         query += " AND (executive_name LIKE ? OR new_role LIKE ? OR company LIKE ?)"
-#         like = f"%{search}%"
-#         params += [like, like, like]
-
-#     if company:
-#         query += " AND company LIKE ?"
-#         params.append(f"%{company}%")
-
-#     if confidence:
-#         query += " AND LOWER(confidence) = ?"
-#         params.append(confidence.lower())
-
-#     query += " ORDER BY discovered_at DESC LIMIT ?"
-#     params.append(limit)
-
-#     conn = get_connection()
-#     conn.row_factory = sqlite3.Row
-#     rows = conn.execute(query, params).fetchall()
-#     conn.close()
-#     return [dict(r) for r in rows]
-
-
-# def get_stats() -> dict:
-#     conn = get_connection()
-#     total = conn.execute("SELECT COUNT(*) FROM moves").fetchone()[0]
-#     high = conn.execute(
-#         "SELECT COUNT(*) FROM moves WHERE LOWER(confidence) = 'high'"
-#     ).fetchone()[0]
-#     cutoff = (datetime.now() - timedelta(hours=24)).isoformat()
-#     last_24h = conn.execute(
-#         "SELECT COUNT(*) FROM moves WHERE discovered_at >= ?", (cutoff,)
-#     ).fetchone()[0]
-#     conn.close()
-#     return {"total_moves": total, "found_last_24h": last_24h, "high_confidence": high}

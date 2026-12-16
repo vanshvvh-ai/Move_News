@@ -1,1 +1,1 @@
-"""SQLite persistence and database inspection tools."""
+"""PostgreSQL persistence and database inspection tools."""

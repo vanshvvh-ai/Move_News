@@ -10,6 +10,7 @@ sources/ or exporters/ needs to change.
 
 import re
 import json
+import random
 import time
 
 from google import genai
@@ -44,8 +45,9 @@ client = genai.Client(api_key=config.GEMINI_API_KEY)
 # API key or a malformed prompt, which will just fail the same way every
 # time. Google's own guidance for 503s is "usually temporary" — a short
 # wait and retry genuinely resolves most of these.
-_MAX_RETRIES = 3
-_RETRY_DELAY_SECONDS = 15
+_MAX_RETRIES = 5
+_RETRY_BASE_DELAY_SECONDS = 5
+_MAX_RETRY_DELAY_SECONDS = 60
 
 
 def _is_transient_gemini_error(error: Exception) -> bool:
@@ -78,22 +80,31 @@ def _is_transient_gemini_error(error: Exception) -> bool:
 
 def _call_gemini_with_retry(prompt: str):
     """
-    Calls Gemini with retry-on-transient-failure. Raises the last exception
-    if all attempts fail, so the caller's existing try/except still handles
-    genuine failures (bad prompt, auth issue) the same as before.
+    Retry transient Gemini failures up to five times with capped exponential
+    full jitter. Raises the final exception when retries are exhausted.
     """
     last_error = None
-    for attempt in range(1, _MAX_RETRIES + 1):
+    for attempt in range(1, _MAX_RETRIES + 2):
         try:
             return client.models.generate_content(model=config.GEMINI_MODEL, contents=prompt)
         except Exception as e:
             last_error = e
             error_text = str(e)
-            if _is_transient_gemini_error(e) and attempt < _MAX_RETRIES:
+            if _is_transient_gemini_error(e) and attempt <= _MAX_RETRIES:
+                delay_cap = min(
+                    _MAX_RETRY_DELAY_SECONDS,
+                    _RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+                )
+                delay = random.uniform(0, delay_cap)
                 print(f"    [retry] Gemini call failed (attempt {attempt}/{_MAX_RETRIES}), "
-                      f"retrying in {_RETRY_DELAY_SECONDS}s: {error_text[:150]}")
-                time.sleep(_RETRY_DELAY_SECONDS)
+                      f"retrying in {delay:.1f}s: {error_text[:150]}")
+                time.sleep(delay)
             else:
+                if _is_transient_gemini_error(e):
+                    print(
+                        f"    [error] Gemini call failed after {_MAX_RETRIES} retries "
+                        f"({_MAX_RETRIES + 1} attempts): {error_text[:200]}"
+                    )
                 raise
     raise last_error
 

@@ -26,8 +26,12 @@ def main():
         print(f"    {row['source_url']}\n")
 
     conn = db.get_connection()
-    count = conn.execute("SELECT COUNT(*) FROM processed_items").fetchone()[0]
-    conn.close()
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) AS count FROM processed_articles"
+        ).fetchone()["count"]
+    finally:
+        conn.close()
     print(f"=== {count} headline/post(s) marked as processed (won't be re-sent to Gemini) ===")
 
 if __name__ == "__main__":

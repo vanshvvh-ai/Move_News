@@ -1,0 +1,41 @@
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+google-service-account*.json
+*service-account*.json
+credentials.json
+
+# Local databases and generated outputs
+*.db
+*.db-*
+*.db.*
+exports/
+logs/
+*.log
+setfit_train.csv
+setfit_test.csv
+/all_code.txt
+/check_real_db.py
+/alip/core/utils.py
+
+# Local-only development resources
+tests/
+exporters/
+experiments/
+.venv/
+venv/
+env/
+
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+.DS_Store
+Thumbs.db

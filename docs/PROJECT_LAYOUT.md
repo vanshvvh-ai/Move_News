@@ -12,6 +12,7 @@
 ## Implementation packages
 
 - `alip/core/`: pipeline orchestration and workflow helpers.
+- `alip/api/`: FastAPI endpoints and request/response schemas for the separate frontend.
 - `alip/ai/`: Gemini client, extraction, prompts, and data models.
 - `alip/model/`: production Scikit-learn inference, feature transforms, and model artifact.
 - `alip/database/`: PostgreSQL persistence, deduplication helpers, and DB viewer.
@@ -23,6 +24,8 @@
 - `DATABASE_URL` selects the PostgreSQL database; the local `.env` should point
   to the `Scraper` database.
 - `DATABASE_SCHEMA` selects the PostgreSQL schema and defaults to `public`.
+- `FRONTEND_ORIGINS` is a comma-separated CORS allowlist for the API.
+- `API_KEY`, when set, enables the `X-API-Key` placeholder check.
 - Classifier CSV output is opt-in with `--export-classifier`; normal scans do
   not run the internal Slack or Sheets exporters.
 - `SCIKIT_PRE_SCRAPE_THRESHOLD` configures the Stage-1 download gate (default

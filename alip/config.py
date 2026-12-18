@@ -42,6 +42,9 @@ GEMINI_MODEL = "gemini-3.6-flash"  # gemini-2.5-flash is deprecated (fully shuts
 # Search tuning — this is your "intel" knob panel
 # ---------------------------------------------------------------------------
 RECENCY_WINDOW_DAYS = 6      # only keep items published within this many days
+MAX_ARTICLE_AGE_DAYS = int(os.environ.get("MAX_ARTICLE_AGE_DAYS", "30"))
+if MAX_ARTICLE_AGE_DAYS < 0:
+    raise ValueError("MAX_ARTICLE_AGE_DAYS must be non-negative.")
 
 # How many Google News query/region combinations to fetch AT THE SAME TIME
 # instead of one after another. This is the main lever for scan speed —
@@ -64,24 +67,46 @@ SCAN_START_HOUR = 10   # 24-hour format, local system time
 SCAN_END_HOUR = 18
 SCAN_INTERVAL_MINUTES = 60
 
-GOOGLE_NEWS_QUERIES = [
-    "aviation CEO appointed",
-    "airline CEO named",
-    # "aerospace CEO appointed",
-    # "airport CEO named",
-    # "aviation chairman appointed",
-    # "airline board member appointed",
-    # "aerospace president appointed",
-    # "aviation CFO named",
-    # "airline managing director appointed",
-    # "aerospace executive promoted",
-    # "airline succeeds as CEO",
-    # "aviation steps down as CEO",
-    # "aviation names COO",
-    # "airline appoints board of directors",
-    # "appointed CEO of airline",
-    # "aerospace names president",
+_SUBJECTS = [
+    '(airline OR airlines OR airways)',
+    '(airport OR "air navigation" OR "civil aviation authority")',
+    '(aerospace OR "aircraft maker" OR "space company")',
+    '(aviation OR "air cargo" OR "aircraft leasing" OR MRO)',
 ]
+
+_ACTIONS = [
+    '(appoints OR appointed OR names OR "named as")',
+    '("joins as" OR promotes OR promoted OR "takes over as")',
+    '("steps down" OR resigns OR retires OR "to succeed")',
+]
+
+_ROLES = '(CEO OR CFO OR COO OR chief OR president OR chairman OR director)'
+
+GOOGLE_NEWS_QUERIES = [
+    f'{subject} {action} {_ROLES} when:{RECENCY_WINDOW_DAYS}d'
+    for subject in _SUBJECTS
+    for action in _ACTIONS
+]
+
+
+# GOOGLE_NEWS_QUERIES = [
+#     # "aviation CEO appointed",
+#     # "airline CEO named",
+#     # "aerospace CEO appointed",
+#     # "airport CEO named",
+#     # "aviation chairman appointed",
+#     # "airline board member appointed",
+#     # "aerospace president appointed",
+#     # "aviation CFO named",
+#     # "airline managing director appointed",
+#     # "aerospace executive promoted",
+#     # "airline succeeds as CEO",
+#     # "aviation steps down as CEO",
+#     # "aviation names COO",
+#     # "airline appoints board of directors",
+#     "appointed CEO of airline",
+#     "aerospace names president",
+# ]
 
 # Google News RSS defaults to one country's edition. Querying only
 # gl=US&ceid=US:en means leadership news covered primarily by regional
@@ -96,8 +121,8 @@ GOOGLE_NEWS_QUERIES = [
 GOOGLE_NEWS_REGIONS = [
     {"hl": "en-US", "gl": "US", "ceid": "US:en"},   # North America
     {"hl": "en-GB", "gl": "GB", "ceid": "GB:en"},   # UK / Europe
-    # {"hl": "en-IN", "gl": "IN", "ceid": "IN:en"},   # South Asia
-    # {"hl": "en-AE", "gl": "AE", "ceid": "AE:en"},   # Middle East / Gulf carriers
+    {"hl": "en-IN", "gl": "IN", "ceid": "IN:en"},   # South Asia
+    {"hl": "en-AE", "gl": "AE", "ceid": "AE:en"},   # Middle East / Gulf carriers
 ]
 
 # Google Custom Search JSON API — used to discover LinkedIn posts, since

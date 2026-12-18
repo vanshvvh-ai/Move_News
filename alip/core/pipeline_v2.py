@@ -5,7 +5,7 @@ import concurrent.futures
 import csv
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +47,19 @@ CLASSIFICATION_FIELDS = [
     "fallback_reason",
     "action",
 ]
+
+
+class ScanCancelled(Exception):
+    """Raised when a scan has received a cooperative cancellation request."""
+
+
+def _scan_cancellation_check(scan_id: str | None):
+    return (lambda: db.is_scan_stopping(scan_id)) if scan_id else None
+
+
+def _raise_if_cancelled(should_cancel) -> None:
+    if should_cancel and should_cancel():
+        raise ScanCancelled()
 
 
 def _published_at(url: str):
@@ -239,12 +252,20 @@ def reevaluate_pending(progress=print) -> dict:
     }
 
 
-def collect_new_headlines(progress=print) -> tuple[int, list[dict]]:
+def collect_new_headlines(
+    progress=print,
+    regions: list[dict] | None = None,
+    should_cancel=None,
+) -> tuple[int, list[dict]]:
     """Fetch RSS items, deduplicate canonical URLs, and skip known articles."""
+    _raise_if_cancelled(should_cancel)
+    selected_regions = (
+        config.GOOGLE_NEWS_REGIONS if regions is None else regions
+    )
     pairs = [
         (query, region)
         for query in config.GOOGLE_NEWS_QUERIES
-        for region in config.GOOGLE_NEWS_REGIONS
+        for region in selected_regions
     ]
     fetched_items: list[dict] = []
     with concurrent.futures.ThreadPoolExecutor(
@@ -260,6 +281,10 @@ def collect_new_headlines(progress=print) -> tuple[int, list[dict]]:
         for done, future in enumerate(
             concurrent.futures.as_completed(futures), start=1
         ):
+            if should_cancel and should_cancel():
+                for pending in futures:
+                    pending.cancel()
+                raise ScanCancelled()
             query, region = futures[future]
             items = future.result()
             progress(
@@ -378,8 +403,10 @@ def _score_candidates(
     candidates: list[dict],
     model,
     progress=print,
+    should_cancel=None,
 ) -> list[dict]:
     """Gate on headline/snippet score, then download and score shortlisted articles."""
+    _raise_if_cancelled(should_cancel)
     if not candidates:
         return []
 
@@ -416,13 +443,17 @@ def _score_candidates(
         for index, item in enumerate(candidates)
     ]
     if download_indexes:
-        fetched = article_fetcher.download_all(
-            [candidates[index]["url"] for index in download_indexes],
-            concurrency=ARTICLE_CONCURRENCY,
-            max_chars=ARTICLE_MAX_CHARS,
-        )
-        for index, result in zip(download_indexes, fetched):
-            downloads[index] = result
+        for start in range(0, len(download_indexes), ARTICLE_CONCURRENCY):
+            _raise_if_cancelled(should_cancel)
+            batch_indexes = download_indexes[start : start + ARTICLE_CONCURRENCY]
+            fetched = article_fetcher.download_all(
+                [candidates[index]["url"] for index in batch_indexes],
+                concurrency=ARTICLE_CONCURRENCY,
+                max_chars=ARTICLE_MAX_CHARS,
+            )
+            for index, result in zip(batch_indexes, fetched):
+                downloads[index] = result
+            _raise_if_cancelled(should_cancel)
 
     scored = []
     chunk_inputs = []
@@ -430,9 +461,11 @@ def _score_candidates(
     def score_chunk_batch() -> None:
         if not chunk_inputs:
             return
+        _raise_if_cancelled(should_cancel)
         chunk_scores = prefilter.classify_batch(
             chunk_inputs, threshold=POST_SCRAPE_THRESHOLD, model=model
         )
+        _raise_if_cancelled(should_cancel)
         for chunk_score in chunk_scores:
             index = chunk_score["_candidate_index"]
             probability = float(chunk_score["probability"])
@@ -444,6 +477,7 @@ def _score_candidates(
     for index, (candidate, download, pre_score) in enumerate(
         zip(candidates, downloads, pre_scores)
     ):
+        _raise_if_cancelled(should_cancel)
         article_text = str(download.get("text") or "").strip()
         hint = str(download.get("hint") or "error")
         words = article_text.split()
@@ -451,11 +485,42 @@ def _score_candidates(
             phrase in article_text.casefold() for phrase in BOT_BLOCK_PHRASES
         )
         can_score_body = bool(article_text) and len(words) >= 20 and not blocked_text
+        article_date = download.get("article_date")
+        parsed_article_date = None
+        if article_date:
+            try:
+                parsed_article_date = datetime.fromisoformat(
+                    str(article_date).replace("Z", "+00:00")
+                )
+            except ValueError:
+                parsed_article_date = None
+            if parsed_article_date and parsed_article_date.tzinfo is None:
+                parsed_article_date = parsed_article_date.replace(tzinfo=timezone.utc)
+            if parsed_article_date:
+                parsed_article_date = parsed_article_date.astimezone(timezone.utc)
+                now = datetime.now(timezone.utc)
+                if parsed_article_date > now:
+                    parsed_article_date = None
+        is_too_old = bool(
+            parsed_article_date
+            and datetime.now(timezone.utc) - parsed_article_date
+            > timedelta(days=config.MAX_ARTICLE_AGE_DAYS)
+        )
+        if parsed_article_date:
+            candidate["published_at"] = parsed_article_date.isoformat(
+                timespec="seconds"
+            )
         scored.append(
             {
                 **candidate,
                 "text": article_text,
                 "hint": hint,
+                "article_date": (
+                    parsed_article_date.isoformat(timespec="seconds")
+                    if parsed_article_date
+                    else None
+                ),
+                "article_too_old": is_too_old,
                 "pre_scrape_prob": float(pre_score["probability"]),
                 "post_scrape_prob": None,
                 "model_route": "GENERAL_NEWS",
@@ -463,7 +528,7 @@ def _score_candidates(
                 "body_scored": can_score_body,
             }
         )
-        if can_score_body:
+        if can_score_body and not is_too_old:
             for chunk in _article_chunks(article_text):
                 chunk_inputs.append(
                     {
@@ -477,6 +542,9 @@ def _score_candidates(
     score_chunk_batch()
 
     for item in scored:
+        if item["article_too_old"]:
+            item["fallback_reason"] = "article_too_old"
+            continue
         post_probability = item["post_scrape_prob"]
         post_passes = (
             post_probability is not None
@@ -509,6 +577,7 @@ def process_queue(
     process_gemini: bool = True,
     export_classifier: bool = False,
     already_deduplicated: bool = False,
+    scan_id: str | None = None,
 ) -> dict:
     """Score queued/new candidates, then send only the selected mode to Gemini."""
     if mode not in ("news", "movement"):
@@ -524,13 +593,17 @@ def process_queue(
             "retry": 0,
             "extraction_attempted": 0,
             "extraction_failed": 0,
+            "skipped_old_articles": 0,
             "new_moves": [],
             "classifier_csv": None,
         }
 
     classifier = model if model is not None else prefilter.load_model()
     candidates = rows if already_deduplicated else _deduplicate_candidates(rows)
-    scored = _score_candidates(candidates, classifier, progress)
+    should_cancel = _scan_cancellation_check(scan_id)
+    scored = _score_candidates(
+        candidates, classifier, progress, should_cancel=should_cancel
+    )
     pending_urls = db.get_pending_urls() if write else set()
     selected = []
     csv_rows = []
@@ -543,9 +616,11 @@ def process_queue(
         "retry": 0,
         "extraction_attempted": 0,
         "extraction_failed": 0,
+        "skipped_old_articles": 0,
     }
 
     for item in scored:
+        _raise_if_cancelled(should_cancel)
         content_hash = item.get("content_hash") or db.hash_article_url(item["url"])
         item["content_hash"] = content_hash
         route = item["model_route"]
@@ -561,7 +636,7 @@ def process_queue(
                 route,
                 item["pre_scrape_prob"],
                 item["post_scrape_prob"],
-                item["hint"],
+                "article_too_old" if item.get("article_too_old") else item["hint"],
             )
 
         selected_for_mode = (
@@ -571,6 +646,32 @@ def process_queue(
         already_pending = (
             dedupe_keys.canonical_url(item["url"]) in pending_urls if write else False
         )
+
+        if item.get("article_too_old"):
+            counts["skipped_old_articles"] += 1
+            if write:
+                db.discard_old_article(content_hash, item["url"])
+            action = "SKIPPED_OLD_ARTICLE"
+            csv_rows.append(
+                {
+                    "mode": mode,
+                    "headline": item["headline"],
+                    "snippet": item.get("snippet", ""),
+                    "url": item["url"],
+                    "published_at": item.get("published_at"),
+                    "model_route": "GENERAL_NEWS",
+                    "pre_scrape_prob": item["pre_scrape_prob"],
+                    "post_scrape_prob": (
+                        ""
+                        if item["post_scrape_prob"] is None
+                        else item["post_scrape_prob"]
+                    ),
+                    "scrape_hint": item["hint"],
+                    "fallback_reason": "article_too_old",
+                    "action": action,
+                }
+            )
+            continue
 
         if selected_for_mode:
             if write:
@@ -583,6 +684,8 @@ def process_queue(
                         "movement" if mode == "movement" else "news",
                         snippet=item.get("snippet"),
                     )
+                if scan_id:
+                    db.link_pending_to_scan(scan_id, content_hash)
                 if item["hint"] == "temporary":
                     db.record_download_failure(content_hash, MAX_ATTEMPTS)
                 elif item["hint"] not in ("ok", "thin", "fallback"):
@@ -674,11 +777,27 @@ def process_queue(
             f"Gemini extraction for {len(selected)} "
             f"{'leadership change' if mode == 'movement' else 'general news'} item(s)..."
         )
-        outcomes = extract.extract_from_articles(selected)
+        outcomes = extract.extract_from_articles(
+            selected, should_cancel=should_cancel
+        )
+        counts["extraction_attempted"] = sum(
+            1 for outcome in outcomes
+            if outcome and outcome.get("status") != "cancelled"
+        )
         for item, outcome in zip(selected, outcomes):
+            if outcome and outcome.get("status") == "cancelled":
+                break
             if not outcome or outcome.get("status") != "ok":
                 counts["retry"] += 1
                 counts["extraction_failed"] += 1
+                if write and scan_id:
+                    db.record_scan_failure(
+                        scan_id,
+                        item["content_hash"],
+                        item["headline"],
+                        item["url"],
+                        (outcome or {}).get("reason") or "extraction_failed",
+                    )
                 continue
 
             if write:
@@ -722,25 +841,42 @@ def run_stage2(
     process_gemini: bool = True,
     queue_only: bool = False,
     export_classifier: bool = False,
+    include_pending: bool = True,
+    scan_id: str | None = None,
+    regions: list[dict] | None = None,
 ) -> dict:
     """Run collection, article download, Scikit scoring, and mode routing."""
     if mode not in ("news", "movement"):
         raise ValueError("mode must be either 'news' or 'movement'.")
     preview = preview_csv is not None
+    headlines_found = 0
     if preview:
         candidates = _load_preview_candidates(preview_csv)
         progress(f"PREVIEW: loaded {len(candidates)} candidate(s) from {preview_csv}")
     else:
         candidates = []
         if not queue_only:
-            total, candidates = collect_new_headlines(progress)
-            progress(f"{len(candidates)} new candidate(s) from {total} unique RSS items")
+            headlines_found, candidates = collect_new_headlines(
+                progress,
+                regions=regions,
+                should_cancel=_scan_cancellation_check(scan_id),
+            )
+            progress(
+                f"{len(candidates)} new candidate(s) from "
+                f"{headlines_found} unique RSS items"
+            )
 
-        if not queue_only:
+        if not queue_only and include_pending:
             pending_rows = [dict(row) for row in db.get_pending(PASS2_LIMIT)]
             candidates = pending_rows + candidates
         else:
-            candidates = [dict(row) for row in db.get_pending(PASS2_LIMIT)]
+            if queue_only:
+                pending = (
+                    db.get_scan_pending(scan_id)
+                    if scan_id
+                    else db.get_pending(PASS2_LIMIT)
+                )
+                candidates = [dict(row) for row in pending]
 
     candidates = _deduplicate_candidates(candidates)
     if limit is not None:
@@ -748,7 +884,7 @@ def run_stage2(
             raise ValueError("limit must be at least 1.")
         candidates = candidates[:limit]
     progress(f"Scoring {len(candidates)} candidate(s) in {mode!r} mode.")
-    return process_queue(
+    result = process_queue(
         candidates,
         write=not preview,
         progress=progress,
@@ -757,7 +893,9 @@ def run_stage2(
         process_gemini=process_gemini,
         export_classifier=export_classifier,
         already_deduplicated=True,
+        scan_id=scan_id,
     )
+    return {**result, "headlines_found": headlines_found}
 
 
 def run_full(
@@ -769,6 +907,9 @@ def run_full(
     progress=print,
     mode="movement",
     export_classifier=False,
+    include_pending=True,
+    scan_id=None,
+    regions=None,
 ) -> dict:
     """Run one complete live scan, or a read-only CSV preview."""
     if preview_csv is None:
@@ -783,6 +924,35 @@ def run_full(
         process_gemini=not classification_only and (preview_csv is None or pass2),
         queue_only=queue_only,
         export_classifier=export_classifier,
+        include_pending=include_pending,
+        scan_id=scan_id,
+        regions=regions,
+    )
+
+
+def run_scan_fetch_phase(
+    scan_id: str,
+    progress=print,
+    regions: list[dict] | None = None,
+) -> dict:
+    """Fetch and classify new headlines, queueing candidates without Gemini."""
+    return run_full(
+        classification_only=True,
+        progress=progress,
+        mode="movement",
+        include_pending=False,
+        scan_id=scan_id,
+        regions=regions,
+    )
+
+
+def run_scan_extraction_phase(scan_id: str, progress=print) -> dict:
+    """Extract only pending rows associated with this scan."""
+    return run_full(
+        queue_only=True,
+        progress=progress,
+        mode="movement",
+        scan_id=scan_id,
     )
 
 

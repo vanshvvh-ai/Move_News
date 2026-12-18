@@ -1,6 +1,7 @@
 """PostgreSQL persistence for ALIP."""
 
 import hashlib
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,9 @@ _TABLES = (
     "alip_schema_metadata",
     "processed_articles",
     "pending_articles",
+    "scan_runs",
+    "scan_run_pending",
+    "scan_run_failures",
     "classification_results",
     "moves",
     "move_sources",
@@ -182,6 +186,65 @@ def init_db() -> None:
                 )"""
             )
             conn.execute(
+                """CREATE TABLE IF NOT EXISTS scan_runs (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('queued', 'fetching', 'fetched', 'extracting',
+                                   'stopping', 'cancelled', 'done', 'failed')
+                    ),
+                    phase TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK (mode IN ('movements')),
+                    progress_message TEXT NOT NULL DEFAULT '',
+                    counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    regions JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    error TEXT,
+                    started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    finished_at TIMESTAMPTZ
+                )"""
+            )
+            conn.execute(
+                """ALTER TABLE scan_runs
+                   ADD COLUMN IF NOT EXISTS regions JSONB NOT NULL
+                   DEFAULT '[]'::jsonb"""
+            )
+            conn.execute(
+                "ALTER TABLE scan_runs DROP CONSTRAINT IF EXISTS scan_runs_status_check"
+            )
+            conn.execute(
+                """ALTER TABLE scan_runs ADD CONSTRAINT scan_runs_status_check
+                   CHECK (status IN ('queued', 'fetching', 'fetched', 'extracting',
+                                     'stopping', 'cancelled', 'done', 'failed'))"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS scan_run_pending (
+                    scan_id TEXT NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
+                    content_hash TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (scan_id, content_hash)
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS scan_run_failures (
+                    scan_id TEXT NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
+                    content_hash TEXT NOT NULL,
+                    headline TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (scan_id, content_hash)
+                )"""
+            )
+            conn.execute("DROP INDEX IF EXISTS uq_scan_runs_active")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_scan_runs_active "
+                "ON scan_runs ((1)) "
+                "WHERE status IN ('queued', 'fetching', 'extracting', 'stopping')"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scan_run_pending_hash "
+                "ON scan_run_pending(content_hash)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_moves_company_change "
                 "ON moves(company_key, change_type)"
             )
@@ -201,6 +264,405 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_classification_route "
                 "ON classification_results(route, mode)"
             )
+    finally:
+        conn.close()
+
+
+def create_scan_run(scan_id: str, regions: list[str] | None = None) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO scan_runs
+               (id, status, phase, mode, progress_message, regions)
+               VALUES (%s, 'queued', 'queued', 'movements', %s, %s::jsonb)""",
+            (scan_id, "Scan queued.", json.dumps(regions or [])),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_scan_run(scan_id: str) -> dict | None:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT id, status, phase, mode, progress_message, counts, regions,
+                      error, started_at, finished_at
+               FROM scan_runs WHERE id = %s""",
+            (scan_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def get_active_scan_run() -> dict | None:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT id, status, phase, mode, progress_message, counts, regions,
+                      error, started_at, finished_at
+               FROM scan_runs
+               WHERE status IN ('queued', 'fetching', 'extracting', 'stopping')
+               ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def request_scan_stop(scan_id: str) -> dict | None:
+    conn = get_connection()
+    try:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT id, status FROM scan_runs WHERE id = %s FOR UPDATE",
+                (scan_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            status = row["status"]
+            if status == "stopping":
+                return row
+            if status == "fetched":
+                conn.execute(
+                    """UPDATE scan_runs
+                       SET status = 'cancelled', phase = 'cancelled',
+                           progress_message = 'Scan cancelled.',
+                           finished_at = CURRENT_TIMESTAMP
+                       WHERE id = %s AND status = 'fetched'""",
+                    (scan_id,),
+                )
+                _remove_unprocessed_scan_pending(conn, scan_id)
+                return {"id": scan_id, "status": "cancelled", "accepted": True}
+            if status in ("queued", "fetching", "extracting"):
+                conn.execute(
+                    """UPDATE scan_runs
+                       SET status = 'stopping', phase = 'stopping',
+                           progress_message = 'Stopping scan after the current operation.'
+                       WHERE id = %s AND status = %s""",
+                    (scan_id, status),
+                )
+                return {"id": scan_id, "status": "stopping"}
+            return row
+    finally:
+        conn.close()
+
+
+def _remove_unprocessed_scan_pending(conn, scan_id: str) -> None:
+    conn.execute(
+        """DELETE FROM pending_articles AS p
+           USING scan_run_pending AS srp
+           WHERE srp.scan_id = %s
+             AND srp.content_hash = p.content_hash
+             AND NOT EXISTS (
+                 SELECT 1 FROM processed_articles AS pa
+                 WHERE pa.content_hash = p.content_hash
+             )""",
+        (scan_id,),
+    )
+
+
+def finish_scan_cancellation(scan_id: str) -> bool:
+    conn = get_connection()
+    try:
+        with conn.transaction():
+            row = conn.execute(
+                """UPDATE scan_runs
+                   SET status = 'cancelled', phase = 'cancelled',
+                       progress_message = 'Scan cancelled.',
+                       finished_at = CURRENT_TIMESTAMP
+                   WHERE id = %s AND status = 'stopping'
+                   RETURNING id""",
+                (scan_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            _remove_unprocessed_scan_pending(conn, scan_id)
+            return True
+    finally:
+        conn.close()
+
+
+def is_scan_stopping(scan_id: str) -> bool:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT status FROM scan_runs WHERE id = %s",
+            (scan_id,),
+        ).fetchone()
+        return bool(row and row["status"] == "stopping")
+    finally:
+        conn.close()
+
+
+def get_latest_scan_run() -> dict | None:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT id, status, phase, mode, progress_message, counts, regions,
+                      error, started_at, finished_at
+               FROM scan_runs
+               ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def update_scan_run(
+    scan_id: str,
+    *,
+    status: str | None = None,
+    phase: str | None = None,
+    progress_message: str | None = None,
+    counts: dict | None = None,
+    error: str | None = None,
+    finished: bool = False,
+) -> None:
+    fields = []
+    params = []
+    for column, value in (
+        ("status", status),
+        ("phase", phase),
+        ("progress_message", progress_message),
+        ("error", error),
+    ):
+        if value is not None:
+            fields.append(f"{column} = %s")
+            params.append(value)
+    if counts is not None:
+        fields.append("counts = %s::jsonb")
+        params.append(json.dumps(counts))
+    if finished:
+        fields.append("finished_at = CURRENT_TIMESTAMP")
+    if not fields:
+        return
+    params.append(scan_id)
+    conn = get_connection()
+    try:
+        guard_stopping = status not in ("stopping", "cancelled")
+        where_clause = (
+            "WHERE id = %s AND status <> 'stopping'"
+            if guard_stopping
+            else "WHERE id = %s"
+        )
+        conn.execute(
+            f"UPDATE scan_runs SET {', '.join(fields)} {where_clause}",
+            tuple(params),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def claim_scan_extraction(scan_id: str) -> dict | None:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """UPDATE scan_runs
+               SET status = 'extracting', phase = 'extracting',
+                   progress_message = 'Starting movement extraction.'
+               WHERE id = %s AND status = 'fetched'
+               RETURNING id, status, phase, mode, progress_message, counts, regions,
+                         error,
+                         started_at, finished_at""",
+            (scan_id,),
+        ).fetchone()
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def fail_interrupted_scan_runs() -> None:
+    conn = get_connection()
+    try:
+        with conn.transaction():
+            stopping = conn.execute(
+                "SELECT id FROM scan_runs WHERE status = 'stopping'"
+            ).fetchall()
+            stopping_ids = [row["id"] for row in stopping]
+            if stopping_ids:
+                conn.execute(
+                    """DELETE FROM pending_articles AS p
+                       USING scan_run_pending AS srp
+                       WHERE srp.content_hash = p.content_hash
+                         AND srp.scan_id = ANY(%s)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM processed_articles AS pa
+                             WHERE pa.content_hash = p.content_hash
+                         )""",
+                    (stopping_ids,),
+                )
+                conn.execute(
+                    """UPDATE scan_runs
+                       SET status = 'cancelled', phase = 'cancelled',
+                           progress_message = 'Scan cancelled during server restart.',
+                           finished_at = CURRENT_TIMESTAMP
+                       WHERE id = ANY(%s) AND status = 'stopping'""",
+                    (stopping_ids,),
+                )
+            conn.execute(
+                """UPDATE scan_runs
+                   SET status = 'failed', phase = 'failed',
+                       progress_message = 'Scan interrupted by server restart.',
+                       error = 'Scan interrupted by server restart.',
+                       finished_at = CURRENT_TIMESTAMP
+                   WHERE status IN ('queued', 'fetching', 'extracting')"""
+            )
+    finally:
+        conn.close()
+
+
+def link_pending_to_scan(scan_id: str, content_hash: str) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO scan_run_pending (scan_id, content_hash)
+               SELECT %s, content_hash FROM pending_articles
+               WHERE content_hash = %s
+               ON CONFLICT (scan_id, content_hash) DO NOTHING""",
+            (scan_id, content_hash),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_scan_pending(scan_id: str) -> list[dict]:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT p.content_hash, p.headline, p.url, p.published_at, p.kind,
+                      p.category, p.snippet, p.attempts, p.download_attempts,
+                      p.download_state, p.created_at
+               FROM pending_articles AS p
+               INNER JOIN scan_run_pending AS srp
+                   ON srp.content_hash = p.content_hash
+               WHERE srp.scan_id = %s
+               ORDER BY p.created_at""",
+            (scan_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def record_scan_failure(
+    scan_id: str,
+    content_hash: str,
+    headline: str,
+    url: str,
+    reason: str,
+) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO scan_run_failures
+               (scan_id, content_hash, headline, url, reason, failed_at)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               ON CONFLICT (scan_id, content_hash) DO NOTHING""",
+            (scan_id, content_hash, headline, url, reason, _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_scan_failures(scan_id: str) -> list[dict]:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT headline, url, reason, failed_at
+               FROM scan_run_failures
+               WHERE scan_id = %s
+               ORDER BY failed_at, content_hash""",
+            (scan_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def list_moves_between(start: datetime, end: datetime) -> list[dict]:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT id, executive_name, new_role, company, change_type,
+                      previous_role, previous_company, predecessor, effective_date,
+                      source_name, source_url, published_at, confidence, needs_review,
+                      discovered_at
+               FROM moves
+               WHERE discovered_at >= %s AND discovered_at < %s
+               ORDER BY discovered_at DESC, id DESC""",
+            (start, end),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_moves_history(
+    start: datetime,
+    end: datetime,
+    page: int,
+    page_size: int,
+    company: str | None = None,
+    query: str | None = None,
+) -> tuple[list[dict], int]:
+    conditions = ["discovered_at >= %s", "discovered_at < %s"]
+    params: list = [start, end]
+    if company:
+        conditions.append("company ILIKE %s")
+        params.append(f"%{company}%")
+    if query:
+        conditions.append(
+            "(executive_name ILIKE %s OR new_role ILIKE %s OR company ILIKE %s)"
+        )
+        pattern = f"%{query}%"
+        params.extend((pattern, pattern, pattern))
+    where_clause = " AND ".join(conditions)
+    offset = (page - 1) * page_size
+    conn = get_connection()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS total FROM moves WHERE {where_clause}",
+            tuple(params),
+        ).fetchone()["total"]
+        rows = conn.execute(
+            """SELECT id, executive_name, new_role, company, change_type,
+                      previous_role, previous_company, predecessor, effective_date,
+                      source_name, source_url, published_at, confidence, needs_review,
+                      discovered_at
+               FROM moves
+               WHERE """
+            + where_clause
+            + " ORDER BY discovered_at DESC, id DESC LIMIT %s OFFSET %s",
+            tuple(params + [page_size, offset]),
+        ).fetchall()
+        return rows, total
+    finally:
+        conn.close()
+
+
+def get_move_summary(move_id: int) -> dict | None:
+    conn = get_connection()
+    try:
+        move = conn.execute(
+            """SELECT id, executive_name, company, summary, source_url
+               FROM moves WHERE id = %s""",
+            (move_id,),
+        ).fetchone()
+        if move is None:
+            return None
+        move["sources"] = conn.execute(
+            """SELECT source_url, source_name
+               FROM move_sources WHERE move_id = %s
+               ORDER BY added_at, id""",
+            (move_id,),
+        ).fetchall()
+        return move
     finally:
         conn.close()
 
@@ -460,7 +922,11 @@ def save_move(move) -> bool:
     try:
         cutoff = _now() - timedelta(days=MERGE_WINDOW_DAYS)
         candidates = conn.execute(
-            """SELECT * FROM moves
+            """SELECT id, executive_name, new_role, company, name_key, company_key,
+                      change_type, previous_role, previous_company, predecessor,
+                      effective_date, summary, source_name, published_at,
+                      text_quality, confidence, needs_review
+               FROM moves
                WHERE change_type = %s AND discovered_at >= %s""",
             (change_type, cutoff),
         ).fetchall()
@@ -789,6 +1255,31 @@ def remove_pending(content_hashes: list[str]) -> None:
                     "DELETE FROM pending_articles WHERE content_hash = %s",
                     (content_hash,),
                 )
+    finally:
+        conn.close()
+
+
+def discard_old_article(content_hash: str, url: str) -> None:
+    canonical = dedupe_keys.canonical_url(url)
+    conn = get_connection()
+    try:
+        with conn.transaction():
+            mark_processed(content_hash, conn=conn)
+            hashes = {content_hash}
+            if canonical:
+                rows = conn.execute(
+                    """SELECT content_hash, url
+                       FROM pending_articles WHERE url IS NOT NULL"""
+                ).fetchall()
+                hashes.update(
+                    row["content_hash"]
+                    for row in rows
+                    if dedupe_keys.canonical_url(row["url"]) == canonical
+                )
+            conn.execute(
+                "DELETE FROM pending_articles WHERE content_hash = ANY(%s)",
+                (list(hashes),),
+            )
     finally:
         conn.close()
 

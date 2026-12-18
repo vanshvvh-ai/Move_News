@@ -277,7 +277,9 @@ def parse_pass2_response(raw_text: str, items: list[dict]) -> tuple[list[dict], 
 
 
 # -------------------------------------------------------------------- driver
-def extract_from_articles(items: list[dict]) -> list[dict]:
+def extract_from_articles(
+    items: list[dict], should_cancel=None
+) -> list[dict]:
     """
     items: dicts with headline, url, text (or None), hint, source_name, published_at.
     Returns one outcome per item, same order. A batch whose Gemini call fails gives
@@ -285,6 +287,13 @@ def extract_from_articles(items: list[dict]) -> list[dict]:
     """
     outcomes: list[dict] = [None] * len(items)
     for start in range(0, len(items), PASS2_BATCH_SIZE):
+        if should_cancel and should_cancel():
+            for index in range(start, len(items)):
+                outcomes[index] = {
+                    **_blank_outcome(),
+                    "status": "cancelled",
+                }
+            break
         chunk = items[start:start + PASS2_BATCH_SIZE]
         try:
             response = _call_gemini_with_retry(build_pass2_prompt(chunk))
@@ -294,7 +303,14 @@ def extract_from_articles(items: list[dict]) -> list[dict]:
                 f"  [error] Pass 2 batch failed for {len(chunk)} article(s); "
                 f"all remain queued for retry: {str(e)[:200]}"
             )
-            result = [{**_blank_outcome(), "status": "failed"} for _ in chunk]
+            result = [
+                {
+                    **_blank_outcome(),
+                    "status": "failed",
+                    "reason": f"{type(e).__name__}: {str(e)[:300]}",
+                }
+                for _ in chunk
+            ]
             stats = {}
         if any(stats.values()):
             print(f"  [note] Pass 2 answer problems: { {k: v for k, v in stats.items() if v} }")
